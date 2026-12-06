@@ -167,6 +167,9 @@ class FeatureExtractor(object):
                 meta = posting.meta
                 if not meta: continue
                 if is_unknown_account(posting.account): continue
+                # An elided amount is not filled in on journal entries; such a
+                # posting has no amount to learn from.
+                if not isinstance(posting.units, Amount): continue
                 key_value_pairs = dict()  # type: ExampleKeyValuePairs
                 for k in meta:
                     extractor = example_posting_key_extractors.get(k, None)
