@@ -134,6 +134,9 @@ def test_modern_multiple_items_adjustments_and_source_postings(tmp_path, modern_
 
 @pytest.mark.parametrize('old,new', [
     ('111-0000001-0000001', 'invalid'),
+    ('111-0000001-0000001', 'X01-0000001-0000001'),
+    ('111-0000001-0000001', 'D1-0000001-0000001'),
+    ('111-0000001-0000001', 'D001-0000001-0000001'),
     ('March 15, 2025', 'March 15'),
     ('data-component="orderDate"', 'data-component="missingDate"'),
     ('data-component="itemTitle"', 'data-component="missingTitle"'),
@@ -197,3 +200,26 @@ def test_modern_explicit_payment_requires_full_date(tmp_path, modern_invoice_htm
 </table></td></tr></table>'''
     with pytest.raises(ValueError, match='Invalid card transaction date'):
         parse_modern_html(tmp_path, modern_invoice_html.replace('</body>', table + '</body>'))
+
+
+def test_modern_digital_order(tmp_path, modern_invoice_html):
+    from beancount.core.amount import Amount
+
+    html = (modern_invoice_html
+            .replace('111-0000001-0000001', 'D01-0000001-0000001')
+            .replace('Shipping &amp; Handling:', 'Promotions:')
+            .replace('$2.50', '-$2.50')
+            .replace('$23.00', '$18.00')
+            .replace('Estimated tax to be collected:', 'Tax Collected:')
+            .replace('$2.07', '$1.35')
+            .replace('Grand Total:', 'Total for this Order:')
+            .replace('$25.07', '$19.35'))
+    path = tmp_path / 'D01-0000001-0000001.html'
+    path.write_text(html)
+    invoice = amazon_invoice.parse_invoice(str(path))
+    assert invoice.order_id == 'D01-0000001-0000001'
+    assert invoice.tax == Amount.from_string('1.35 USD')
+    assert [(a.description, str(a.amount)) for a in invoice.pretax_adjustments] == [
+        ('Promotions', '-2.50 USD')]
+    assert invoice.shipments[0].total == Amount.from_string('19.35 USD')
+    assert invoice.errors == []

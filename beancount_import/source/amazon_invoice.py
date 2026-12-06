@@ -1042,7 +1042,8 @@ def parse_new_style_invoice(soup: BeautifulSoup, locale=Locale_en_US) -> Order:
         return require_find(parent, attrs={'data-component': name})
 
     order_id_text = component(soup, 'orderId').get_text(' ', strip=True)
-    match = re.fullmatch(r'\d{3}-\d{7}-\d{7}', order_id_text)
+    # Digital orders (D01-...) use the same layout as regular orders.
+    match = re.fullmatch(r'(?:\d{3}|D\d{2})-\d{7}-\d{7}', order_id_text)
     if match is None:
         raise ValueError('Invalid order ID: %r' % order_id_text)
     order_id = match.group()
@@ -1106,7 +1107,10 @@ def parse_new_style_invoice(soup: BeautifulSoup, locale=Locale_en_US) -> Order:
                 for label, amount in rows if re.fullmatch(pattern, label, re.IGNORECASE)]
 
     subtotal = summary_amount(locale.items_subtotal)
-    grand_total = summary_amount(locale.regular_total_order)
+    # Digital orders label the total and tax rows the way the old digital
+    # invoice did.
+    grand_total = summary_amount('(?:%s|%s)' % (locale.regular_total_order,
+                                                locale.digital_total_order))
     assert subtotal is not None and grand_total is not None
     pretax = adjustments(locale.pretax_adjustment_fields_pattern)
     posttax = adjustments(locale.posttax_adjustment_fields_pattern)
@@ -1114,7 +1118,9 @@ def parse_new_style_invoice(soup: BeautifulSoup, locale=Locale_en_US) -> Order:
     expected_before_tax = reduce_amounts([subtotal] + [a.amount for a in pretax])
     if before_tax is None:
         before_tax = expected_before_tax
-    tax = summary_amount(locale.regular_estimated_tax, required=False)
+    tax = summary_amount('(?:%s|%s)' % (locale.regular_estimated_tax,
+                                        locale.digital_tax_collected),
+                         required=False)
     if tax is None:
         tax = Amount(ZERO, subtotal.currency)
     total = beancount.core.amount.add(before_tax, tax)
@@ -1168,6 +1174,9 @@ def parse_digital_order_invoice(path: str, locale=Locale_en_US) -> Optional[Orde
     errors = []  # type: Errors
     with open(path, 'rb') as f:
         soup = bs4.BeautifulSoup(f.read(), 'lxml')
+
+    if locale.LOCALE == 'en_US' and soup.find(attrs={'data-component': 'orderId'}):
+        return parse_new_style_invoice(soup, locale=locale)
 
     logger.debug('check if order has been cancelled...')
     def is_cancelled_order(node):
