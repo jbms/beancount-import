@@ -52,3 +52,22 @@ def test_get_unknown_account_group_numbers():
         'Expenses:FIXME:B',
         'Expenses:FIXME',
     ]
+
+
+def test_extract_examples_skips_elided_amounts():
+    class Source:
+        example_posting_key_extractors = {'desc': None}
+        example_transaction_key_extractors = {}
+
+    entries = test_util.parse("""
+        1900-01-01 * "Narration"
+          Expenses:A   3 USD
+            desc: "item"
+          Liabilities:Card
+            desc: "card"
+        """)
+    examples = training.TrainingExamples()
+    training.FeatureExtractor(
+        account_source_map={}, sources=[Source()], skip_accounts=set(),
+    ).extract_examples(entries, examples)
+    assert [target for _, target in examples.training_examples] == ['Expenses:A']
