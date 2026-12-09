@@ -215,6 +215,7 @@ class StaticHandler(tornado.web.RequestHandler):
             contents = contents.replace(
                 self.application.secret_key_pattern.encode(),  # type: ignore
                 self.application.secret_key.encode())  # type: ignore
+            self.set_header('Cache-Control', 'no-store')
         self.write(contents)
 
 
