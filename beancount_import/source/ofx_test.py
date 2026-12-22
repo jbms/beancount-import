@@ -153,3 +153,58 @@ def test_comma_decimal_amounts(tmp_path):
     [statement] = ofx.ParsedOfxFile(set(), str(statement)).parsed_statements
     assert [t.total for t in statement.raw_transactions] == [D('-34.51')]
     assert [b.number for b in statement.raw_cash_balance_entries] == [D('100.99')]
+
+
+def test_buyother_and_sellother(tmp_path):
+    def trade(tag, fitid, units, total):
+        buy_or_sell = 'INVSELL' if tag.startswith('SELL') else 'INVBUY'
+        return (f'<{tag}><{buy_or_sell}><INVTRAN><FITID>{fitid}'
+                '<DTTRADE>20230119</INVTRAN>'
+                '<SECID><UNIQUEID>TESTCUSIP<UNIQUEIDTYPE>CUSIP</SECID>'
+                f'<UNITS>{units}<UNITPRICE>10.00<TOTAL>{total}'
+                f'<SUBACCTSEC>CASH<SUBACCTFUND>CASH</{buy_or_sell}>'
+                f'</{tag}>')
+
+    statement = tmp_path / 'brokerage.ofx'
+    statement.write_text(
+        '<OFX><ORG>broker.test<INVSTMTMSGSRSV1><INVSTMTTRNRS><INVSTMTRS>'
+        '<CURDEF>USD<INVACCTFROM><BROKERID>broker.test<ACCTID>TEST'
+        '</INVACCTFROM><INVTRANLIST>' +
+        trade('BUYOTHER', 'buy-1', '5', '-50.00') +
+        trade('SELLOTHER', 'sell-1', '-2', '20.00') +
+        '</INVTRANLIST></INVSTMTRS></INVSTMTTRNRS></INVSTMTMSGSRSV1>'
+        '<SECLISTMSGSRSV1><SECLIST><OTHERINFO><SECINFO><SECID>'
+        '<UNIQUEID>TESTCUSIP<UNIQUEIDTYPE>CUSIP</SECID>'
+        '<SECNAME>Test Security<TICKER>TEST</SECINFO></OTHERINFO>'
+        '</SECLIST></SECLISTMSGSRSV1></OFX>', encoding='ascii')
+
+    [parsed] = ofx.ParsedOfxFile(set(), str(statement)).parsed_statements
+    assert [t.trantype for t in parsed.raw_transactions] == [
+        'BUYOTHER', 'SELLOTHER']
+
+    journal_path = tmp_path / 'journal.beancount'
+    journal_path.write_text(
+        '2023-01-01 open Assets:Brokerage\n'
+        '  ofx_org: "broker.test"\n'
+        '  ofx_broker_id: "broker.test"\n'
+        '  account_id: "TEST"\n'
+        '  ofx_account_type: "securities_only"\n'
+        '  capital_gains_account: "Income:CapitalGains"\n'
+        '2023-01-01 open Assets:Brokerage:TEST\n'
+        '2023-01-01 commodity TEST\n'
+        '  cusip: "TESTCUSIP"\n', encoding='ascii')
+    journal = JournalEditor(str(journal_path))
+    assert not journal.errors
+    source = ofx.OfxSource([str(statement)], log_status=lambda _: None)
+    results = SourceResults()
+    source.prepare(journal, results)
+    units = {}
+    for result in results.pending:
+        for entry in result.entries:
+            for posting in getattr(entry, 'postings', []):
+                if posting.account == 'Assets:Brokerage:TEST':
+                    units[posting.meta['ofx_type']] = posting.units
+    assert units == {
+        'BUYOTHER': Amount(D('5'), 'TEST'),
+        'SELLOTHER': Amount(D('-2'), 'TEST'),
+    }
