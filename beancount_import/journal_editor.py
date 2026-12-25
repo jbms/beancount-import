@@ -705,6 +705,11 @@ class JournalEditor(object):
         return StagedChanges(self)
 
 
+# Matches a line within a transaction that has only a comment, or only tags and
+# links and maybe a comment.  Beancount does not report where these lines are.
+comment_or_tags_line_re = r'(\s+)((?:[#^][a-zA-Z0-9\-_/.]+\s*)*)(;.*)?'
+
+
 class LineChangeBuilder(object):
     def __init__(self, filename: str, lines: Sequence[str],
                  line_range: Tuple[int, int], line_delta: int) -> None:
@@ -760,6 +765,24 @@ class LineChangeBuilder(object):
 
     def delete_until(self, final_orig_lineno: int):
         self.delete_line(final_orig_lineno - self.orig_lineno)
+
+    def keep_comments(self, keep_tags: bool = True):
+        """Keeps the comment lines at the current position.
+
+        Also keeps lines with only tags and links, unless `keep_tags` is false.
+        """
+        while self.orig_lineno < self.line_range[1]:
+            line = self.lines[self.orig_lineno]
+            m = re.fullmatch(comment_or_tags_line_re, line)
+            if m is None:
+                break
+            indent, tags, comment = m.groups()
+            if keep_tags or not tags:
+                self.keep_line()
+            elif comment:
+                self.replace_line(indent + comment)
+            else:
+                self.delete_line()
 
     def ensure_blank_line(self):
         if self.orig_lineno > 0 and self.lines[self.orig_lineno - 1].strip():
@@ -822,7 +845,8 @@ META_IGNORE = get_meta_ignore()
 metadata_line_re = '^ +([a-z][a-zA-Z0-9\\-_]*) *:( *[^a-zA-Z].*)?$'
 
 
-def compute_metadata_changes(builder, old_meta, new_meta, indent):
+def compute_metadata_changes(builder, old_meta, new_meta, indent,
+                             keep_tags=True):
     printer = beancount.parser.printer.EntryPrinter()
 
     def format_metadata_line(key):
@@ -833,6 +857,9 @@ def compute_metadata_changes(builder, old_meta, new_meta, indent):
     old_meta_not_seen = set(old_meta.keys())
     old_meta_not_seen.difference_update(META_IGNORE)
     while True:
+        if old_meta_not_seen:
+            # The metadata may continue after a comment.
+            builder.keep_comments(keep_tags)
         line = builder.cur_orig_line
         if line is None:
             break
@@ -1059,8 +1086,8 @@ class StagedChanges(object):
                     old_print_result = printer(old_entry).split('\n')
                     new_print_result = printer(new_entry).split('\n')
                     new_entry = builder.set_metadata(new_entry)
-                    if old_print_result[0] == new_print_result[0]:
-                        # First line is the same
+                    same_first_line = old_print_result[0] == new_print_result[0]
+                    if same_first_line:
                         builder.keep_line()
                     else:
                         builder.replace_line(new_print_result[0].rstrip())
@@ -1068,7 +1095,10 @@ class StagedChanges(object):
                         builder=builder,
                         old_meta=old_entry.meta,
                         new_meta=new_entry.meta,
-                        indent=2)
+                        indent=2,
+                        keep_tags=same_first_line)
+                    # A replaced first line already has all tags and links.
+                    builder.keep_comments(keep_tags=same_first_line)
                     assert isinstance(old_entry, Transaction) == isinstance(
                         new_entry, Transaction)
                     if isinstance(old_entry, Transaction):
@@ -1076,6 +1106,7 @@ class StagedChanges(object):
                         next_old_posting_i = 0
                         new_postings = []
                         for new_posting in new_entry.postings:
+                            builder.keep_comments()
                             new_posting = builder.set_metadata(new_posting)
                             new_postings.append(new_posting)
                             if next_old_posting_i < len(old_entry.postings):
@@ -1099,8 +1130,11 @@ class StagedChanges(object):
                                     new_posting_lines.extend(
                                         metadata_text.split('\n'))
                                 builder.add_lines(new_posting_lines)
-                        # Delete all remaining old postings
-                        builder.delete_until(builder.line_range[1])
+                        # Delete all remaining old postings, but not the comments
+                        builder.keep_comments()
+                        while builder.orig_lineno < builder.line_range[1]:
+                            builder.delete_line()
+                            builder.keep_comments()
 
                         # Replace list of postings with postings containing updated filename and lineno
                         # information.

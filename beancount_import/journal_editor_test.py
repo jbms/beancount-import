@@ -252,6 +252,144 @@ def test_transaction_modify_narration(tmpdir):
     check_journal_entries(editor)
 
 
+def test_transaction_keep_comments(tmpdir):
+    journal_path = create_journal(
+        tmpdir, """
+2015-02-01 * "Test transaction"
+  ; Before the metadata
+  key-a: 1
+  ; Between the metadata
+  key-b: 2
+  ; Before the first posting
+  Assets:Account-A  100 USD
+    ; Before the posting metadata
+    key-c: 3
+  ;; Between the postings
+  Assets:Account-B
+  ; After the last posting
+
+; After the transaction
+""")
+    editor = journal_editor.JournalEditor(journal_path)
+    stage = editor.stage_changes()
+    old_entry = editor.entries[0]
+    posting_a, posting_b = old_entry.postings
+    new_entry = old_entry._replace(
+        meta={**old_entry.meta, "key-d": Decimal(4)},
+        postings=[
+            posting_a._replace(meta=dict(posting_a.meta, note="Hello")),
+            posting_b._replace(account="Assets:Account-C"),
+        ])
+    stage.change_entry(old_entry, new_entry)
+    stage.apply()
+    check_file_contents(
+        journal_path, """
+2015-02-01 * "Test transaction"
+  ; Before the metadata
+  key-a: 1
+  ; Between the metadata
+  key-b: 2
+  key-d: 4
+  ; Before the first posting
+  Assets:Account-A  100 USD
+    ; Before the posting metadata
+    key-c: 3
+    note: "Hello"
+  ;; Between the postings
+  Assets:Account-C  -100 USD
+  ; After the last posting
+
+; After the transaction
+""")
+    check_journal_entries(editor)
+
+
+def test_transaction_keep_comments_add_and_remove_postings(tmpdir):
+    journal_path = create_journal(
+        tmpdir, """
+2015-02-01 * "Test transaction"
+  Assets:Account-A  100 USD
+  ; First
+  Assets:Account-B  -100 USD
+  ; Second
+""")
+    editor = journal_editor.JournalEditor(journal_path)
+    old_entry = editor.entries[0]
+    posting_a, posting_b = old_entry.postings
+    three_postings = old_entry._replace(postings=[
+        posting_a,
+        posting_b._replace(units=Amount(Decimal(-60), "USD")),
+        Posting("Assets:Account-C", Amount(Decimal(-40), "USD"), None, None,
+                None, dict(note="Hello")),
+    ])
+    stage = editor.stage_changes()
+    stage.change_entry(old_entry, three_postings)
+    stage.apply()
+    check_file_contents(
+        journal_path, """
+2015-02-01 * "Test transaction"
+  Assets:Account-A  100 USD
+  ; First
+  Assets:Account-B  -60 USD
+  ; Second
+  Assets:Account-C  -40 USD
+    note: "Hello"
+""")
+    check_journal_entries(editor)
+
+    old_entry = editor.entries[0]
+    stage = editor.stage_changes()
+    stage.change_entry(old_entry,
+                       old_entry._replace(postings=old_entry.postings[:1]))
+    stage.apply()
+    check_file_contents(
+        journal_path, """
+2015-02-01 * "Test transaction"
+  Assets:Account-A  100 USD
+  ; First
+  ; Second
+""")
+
+
+def test_transaction_tags_and_links_on_own_line(tmpdir):
+    contents = """
+2015-02-01 * "Test transaction"
+  #tag1 ^link1
+  key-a: 1
+  #tag2 ; Comment
+  Assets:Account-A  100 USD
+  Assets:Account-B
+"""
+    journal_path = create_journal(tmpdir, contents)
+    editor = journal_editor.JournalEditor(journal_path)
+    old_entry = editor.entries[0]
+    assert old_entry.tags == {"tag1", "tag2"}
+    stage = editor.stage_changes()
+    stage.change_entry(old_entry,
+                       old_entry._replace(meta={**old_entry.meta, "key-b": Decimal(2)}))
+    stage.apply()
+    check_file_contents(
+        journal_path, contents.replace("  key-a: 1\n", "  key-a: 1\n  key-b: 2\n"))
+    check_journal_entries(editor)
+
+    # The first line has all tags and links once it is replaced.
+    old_entry = editor.entries[0]
+    stage = editor.stage_changes()
+    stage.change_entry(old_entry,
+                       old_entry._replace(tags=frozenset(["tag2"])))
+    stage.apply()
+    check_file_contents(
+        journal_path, """
+2015-02-01 * "Test transaction" #tag2 ^link1
+  key-a: 1
+  key-b: 2
+  ; Comment
+  Assets:Account-A  100 USD
+  Assets:Account-B
+""")
+    check_journal_entries(editor)
+
+
 def test_two(tmpdir):
     journal_path = create_journal(
         tmpdir, """
