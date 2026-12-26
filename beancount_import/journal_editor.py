@@ -23,6 +23,7 @@ from typing import Union, Dict, Tuple, List, Optional, Set, NamedTuple, Sequence
 import datetime
 import collections
 import contextlib
+import difflib
 import gc
 import glob
 import importlib.util
@@ -766,16 +767,43 @@ class LineChangeBuilder(object):
     def delete_until(self, final_orig_lineno: int):
         self.delete_line(final_orig_lineno - self.orig_lineno)
 
-    def keep_comments(self, keep_tags: bool = True):
+    def replace_until(self, final_orig_lineno: int, new_lines: Sequence[str]):
+        """Replaces the lines up to `final_orig_lineno` with `new_lines`.
+
+        Lines that are the same in both are kept.
+        """
+        start = self.orig_lineno
+        old_lines = self.lines[start:final_orig_lineno]
+        matcher = difflib.SequenceMatcher(None, old_lines, new_lines, False)
+        for _, old_i, old_end, new_i, new_end in matcher.get_opcodes():
+            if old_end - old_i == new_end - new_i:
+                for new_line in new_lines[new_i:new_end]:
+                    self.replace_line(new_line)
+            else:
+                self.delete_until(start + old_end)
+                self.add_lines(new_lines[new_i:new_end])
+
+    def keep_comments(self, keep_tags: bool = True, until_tags: bool = False):
         """Keeps the comment lines at the current position.
 
-        Also keeps lines with only tags and links, unless `keep_tags` is false.
+        Also keeps lines with only tags and links.  If `keep_tags` is false, the
+        tags and links are removed from these lines, and lines with nothing else
+        are deleted.
+
+        If `until_tags` is true, stops after the last line with tags or links.
         """
-        while self.orig_lineno < self.line_range[1]:
-            line = self.lines[self.orig_lineno]
+        matches = []
+        num_until_tags = 0
+        for line in self.lines[self.orig_lineno:self.line_range[1]]:
             m = re.fullmatch(comment_or_tags_line_re, line)
             if m is None:
                 break
+            matches.append(m)
+            if m.group(2):
+                num_until_tags = len(matches)
+        if until_tags:
+            del matches[num_until_tags:]
+        for m in matches:
             indent, tags, comment = m.groups()
             if keep_tags or not tags:
                 self.keep_line()
@@ -904,6 +932,145 @@ def compute_posting_changes(builder: LineChangeBuilder, old_posting: Posting,
         old_meta=old_posting.meta,
         new_meta=new_posting.meta,
         indent=4)
+
+
+def get_new_posting_lines(posting: Posting) -> List[str]:
+    lines = [get_posting_line(posting)]
+    oss = io.StringIO()
+    SortedEntryPrinter().write_metadata(posting.meta, oss, prefix='    ')
+    metadata_text = oss.getvalue().strip('\n')
+    if metadata_text:
+        lines.extend(metadata_text.split('\n'))
+    return lines
+
+
+def match_postings(old_postings: Sequence[Posting],
+                   new_postings: Sequence[Posting]) -> Tuple[Dict[int, int], Dict[int, int]]:
+    """Finds which new posting each old posting became.
+
+    :returns: Two dicts that map indices of old postings to indices of new
+        postings.  The first one has the old postings that were kept or changed,
+        and the second one those that were combined into one of these.
+    """
+
+    def get_location(posting: Posting):
+        meta = posting.meta or {}
+        return meta.get('filename'), meta.get('lineno')
+
+    kept = {}  # type: Dict[int, int]
+    combined = {}  # type: Dict[int, int]
+
+    def is_unmatched(old_i: int) -> bool:
+        return old_i < len(old_postings) and old_i not in kept and old_i not in combined
+
+    def find_combined():
+        # Combining postings adds up their units.
+        for old_i, old_posting in enumerate(old_postings):
+            for kept_i, new_i in kept.items():
+                if (is_unmatched(old_i) and
+                        old_postings[kept_i].account == old_posting.account and
+                        old_postings[kept_i].units != new_postings[new_i].units):
+                    combined[old_i] = new_i
+
+    # The location is missing or different if a posting of another transaction
+    # was merged in.
+    for get_key in (get_location, lambda x: (x.account, x.units),
+                    lambda x: x.account):
+        for new_i, new_posting in enumerate(new_postings):
+            if new_i in kept.values():
+                continue
+            for old_i, old_posting in enumerate(old_postings):
+                if is_unmatched(old_i) and get_key(old_posting) == get_key(new_posting):
+                    kept[old_i] = new_i
+                    break
+    find_combined()
+    # A posting in the same place as an old one replaces it.
+    old_i = 0
+    for new_i in range(len(new_postings)):
+        if new_i in kept.values():
+            old_i = next(k for k, v in kept.items() if v == new_i) + 1
+        elif is_unmatched(old_i):
+            kept[old_i] = new_i
+            old_i += 1
+        else:
+            old_i = len(old_postings)
+    find_combined()
+    return kept, combined
+
+
+def compute_postings_changes(builder: LineChangeBuilder,
+                             old_postings: Sequence[Posting],
+                             new_postings: Sequence[Posting]) -> List[Posting]:
+    """Changes the postings of a transaction.
+
+    A comment belongs to the posting below it, or to the last posting if there
+    is none below, and moves along with it.  If its posting was combined with
+    another one, it moves to the combined posting.  If its posting was removed,
+    it stays in place.
+
+    :returns: The new postings with updated filename and lineno metadata.
+    """
+    new_postings = [x._replace(meta=x.meta or {}) for x in new_postings]
+    kept, combined = match_postings(old_postings, new_postings)
+    # The last item has the comments at the end.
+    comments = [[] for _ in range(len(new_postings) + 1)]  # type: List[List[str]]
+    posting_lines = [get_new_posting_lines(x) for x in new_postings]
+
+    def get_comments(old_i: int) -> List[str]:
+        if old_i in combined:
+            return comments[combined[old_i]]
+        for next_old_i in range(old_i, len(old_postings)):
+            if next_old_i in kept:
+                return comments[kept[next_old_i]]
+        return comments[-1]
+
+    lines = builder.lines
+    lineno = builder.orig_lineno
+    for old_i, old_posting in enumerate(old_postings):
+        start = max(lineno, old_posting.meta['lineno'] - 1)
+        get_comments(old_i).extend(lines[lineno:start])
+        lineno = builder.line_range[1]
+        if old_i + 1 < len(old_postings):
+            lineno = max(start, old_postings[old_i + 1].meta['lineno'] - 1)
+        while lineno > start and re.fullmatch(comment_or_tags_line_re,
+                                              lines[lineno - 1]):
+            lineno -= 1
+        if old_i in kept:
+            posting_builder = LineChangeBuilder(builder.filename, lines,
+                                                (start, lineno), 0)
+            compute_posting_changes(
+                builder=posting_builder,
+                old_posting=old_posting,
+                new_posting=new_postings[kept[old_i]])
+            if posting_builder.orig_lineno != lineno:
+                posting_builder.raise_error('unexpected line')
+            posting_lines[kept[old_i]] = [
+                line for change, line in posting_builder.changes if change >= 0
+            ]
+        else:
+            get_comments(old_i).extend(
+                line for line in lines[start:lineno]
+                if re.fullmatch(comment_or_tags_line_re, line))
+    comments_at_end = lines[lineno:builder.line_range[1]]
+    last_old_i = len(old_postings) - 1
+    last_new_i = kept.get(last_old_i, combined.get(last_old_i))
+    if last_new_i is None or last_new_i == len(new_postings) - 1:
+        comments[-1].extend(comments_at_end)
+    else:
+        # Below its posting, it would belong to the next one.
+        comments[last_new_i].extend(comments_at_end)
+
+    new_lines = []  # type: List[str]
+    result = []
+    for new_i, new_posting in enumerate(new_postings):
+        new_lines.extend(comments[new_i])
+        result.append(
+            builder.set_metadata(new_posting,
+                                 builder.new_lineno + len(new_lines) + 1))
+        new_lines.extend(posting_lines[new_i])
+    new_lines.extend(comments[-1])
+    builder.replace_until(builder.line_range[1], new_lines)
+    return result
 
 
 class StagedChanges(object):
@@ -1098,43 +1265,15 @@ class StagedChanges(object):
                         indent=2,
                         keep_tags=same_first_line)
                     # A replaced first line already has all tags and links.
-                    builder.keep_comments(keep_tags=same_first_line)
+                    builder.keep_comments(
+                        keep_tags=same_first_line, until_tags=True)
                     assert isinstance(old_entry, Transaction) == isinstance(
                         new_entry, Transaction)
                     if isinstance(old_entry, Transaction):
-                        # handle postings
-                        next_old_posting_i = 0
-                        new_postings = []
-                        for new_posting in new_entry.postings:
-                            builder.keep_comments()
-                            new_posting = builder.set_metadata(new_posting)
-                            new_postings.append(new_posting)
-                            if next_old_posting_i < len(old_entry.postings):
-                                old_posting = old_entry.postings[
-                                    next_old_posting_i]
-                                # posting replaces old_posting
-                                compute_posting_changes(
-                                    builder=builder,
-                                    old_posting=old_posting,
-                                    new_posting=new_posting)
-                                next_old_posting_i += 1
-                            else:
-                                new_posting_lines = []
-                                new_posting_lines.append(
-                                    get_posting_line(new_posting))
-                                oss = io.StringIO()
-                                printer.write_metadata(
-                                    new_posting.meta, oss, prefix='    ')
-                                metadata_text = oss.getvalue().strip('\n')
-                                if metadata_text:
-                                    new_posting_lines.extend(
-                                        metadata_text.split('\n'))
-                                builder.add_lines(new_posting_lines)
-                        # Delete all remaining old postings, but not the comments
-                        builder.keep_comments()
-                        while builder.orig_lineno < builder.line_range[1]:
-                            builder.delete_line()
-                            builder.keep_comments()
+                        new_postings = compute_postings_changes(
+                            builder=builder,
+                            old_postings=old_entry.postings,
+                            new_postings=new_entry.postings)
 
                         # Replace list of postings with postings containing updated filename and lineno
                         # information.
