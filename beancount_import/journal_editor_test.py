@@ -252,6 +252,284 @@ def test_transaction_modify_narration(tmpdir):
     check_journal_entries(editor)
 
 
+def test_transaction_keep_comments(tmpdir):
+    journal_path = create_journal(
+        tmpdir, """
+2015-02-01 * "Test transaction"
+  ; Before the metadata
+  key-a: 1
+  ; Between the metadata
+  key-b: 2
+  ; Before the first posting
+  Assets:Account-A  100 USD
+    ; Before the posting metadata
+    key-c: 3
+  ;; Between the postings
+  Assets:Account-B
+  ; After the last posting
+
+; After the transaction
+""")
+    editor = journal_editor.JournalEditor(journal_path)
+    stage = editor.stage_changes()
+    old_entry = editor.entries[0]
+    posting_a, posting_b = old_entry.postings
+    new_entry = old_entry._replace(
+        meta={**old_entry.meta, "key-d": Decimal(4)},
+        postings=[
+            posting_a._replace(meta=dict(posting_a.meta, note="Hello")),
+            posting_b._replace(account="Assets:Account-C"),
+        ])
+    stage.change_entry(old_entry, new_entry)
+    stage.apply()
+    check_file_contents(
+        journal_path, """
+2015-02-01 * "Test transaction"
+  ; Before the metadata
+  key-a: 1
+  ; Between the metadata
+  key-b: 2
+  key-d: 4
+  ; Before the first posting
+  Assets:Account-A  100 USD
+    ; Before the posting metadata
+    key-c: 3
+    note: "Hello"
+  ;; Between the postings
+  Assets:Account-C  -100 USD
+  ; After the last posting
+
+; After the transaction
+""")
+    check_journal_entries(editor)
+
+
+def test_transaction_keep_comments_add_and_remove_postings(tmpdir):
+    journal_path = create_journal(
+        tmpdir, """
+2015-02-01 * "Test transaction"
+  Assets:Account-A  100 USD
+  ; First
+  Assets:Account-B  -100 USD
+  ; Second
+""")
+    editor = journal_editor.JournalEditor(journal_path)
+    old_entry = editor.entries[0]
+    posting_a, posting_b = old_entry.postings
+    three_postings = old_entry._replace(postings=[
+        posting_a,
+        posting_b._replace(units=Amount(Decimal(-60), "USD")),
+        Posting("Assets:Account-C", Amount(Decimal(-40), "USD"), None, None,
+                None, dict(note="Hello")),
+    ])
+    stage = editor.stage_changes()
+    stage.change_entry(old_entry, three_postings)
+    stage.apply()
+    check_file_contents(
+        journal_path, """
+2015-02-01 * "Test transaction"
+  Assets:Account-A  100 USD
+  ; First
+  ; Second
+  Assets:Account-B  -60 USD
+  Assets:Account-C  -40 USD
+    note: "Hello"
+""")
+    check_journal_entries(editor)
+
+    old_entry = editor.entries[0]
+    stage = editor.stage_changes()
+    stage.change_entry(old_entry,
+                       old_entry._replace(postings=old_entry.postings[:1]))
+    stage.apply()
+    check_file_contents(
+        journal_path, """
+2015-02-01 * "Test transaction"
+  Assets:Account-A  100 USD
+  ; First
+  ; Second
+""")
+    # The entries can't be checked, as the transaction no longer balances.
+
+
+def test_transaction_comments_stay_with_postings(tmpdir):
+    contents = """
+2015-02-01 * "Test transaction"
+  #tag1 ; About the transaction
+  ; About A
+  Assets:Account-A  100 USD
+  ; About B
+  Assets:Account-B  -10 USD
+    ; Before the metadata of B
+    note: "B"
+  ; About C
+  Assets:Account-C  -40 USD
+  ; About D
+  Assets:Account-D  -50 USD
+  ; Below D
+"""
+    header = """
+2015-02-01 * "Test transaction"
+  #tag1 ; About the transaction
+"""
+
+    def check_change(get_new_postings, expected):
+        journal_path = create_journal(tmpdir, contents)
+        editor = journal_editor.JournalEditor(journal_path)
+        old_entry = editor.entries[0]
+        stage = editor.stage_changes()
+        stage.change_entry(
+            old_entry,
+            old_entry._replace(postings=get_new_postings(*old_entry.postings)))
+        stage.apply()
+        check_file_contents(journal_path, header + expected)
+        check_journal_entries(editor)
+
+    def with_units(posting, number, **kwargs):
+        return posting._replace(units=Amount(Decimal(number), "USD"), **kwargs)
+
+    # Remove B
+    check_change(
+        lambda a, b, c, d: [a, with_units(c, -50), d], """  ; About A
+  Assets:Account-A  100 USD
+  ; About B
+    ; Before the metadata of B
+  ; About C
+  Assets:Account-C  -50 USD
+  ; About D
+  Assets:Account-D  -50 USD
+  ; Below D
+""")
+
+    # Insert two postings, and change the account of C
+    new_posting = Posting("Assets:Account-E", Amount(Decimal(5), "USD"), None,
+                          None, None, dict(note="E"))
+    check_change(
+        lambda a, b, c, d: [
+            new_posting, a, with_units(new_posting, -5, meta=None), b,
+            c._replace(account="Assets:Account-F"), d
+        ], """  Assets:Account-E  5 USD
+    note: "E"
+  ; About A
+  Assets:Account-A  100 USD
+  Assets:Account-E  -5 USD
+  ; About B
+  Assets:Account-B  -10 USD
+    ; Before the metadata of B
+    note: "B"
+  ; About C
+  Assets:Account-F  -40 USD
+  ; About D
+  Assets:Account-D  -50 USD
+  ; Below D
+""")
+
+    # Reorder the postings, without the line numbers of A and C
+    check_change(
+        lambda a, b, c, d:
+        [d, c._replace(meta={}), b, a._replace(meta={})], """  ; About D
+  ; Below D
+  Assets:Account-D  -50 USD
+  ; About C
+  Assets:Account-C  -40 USD
+  ; About B
+  Assets:Account-B  -10 USD
+    ; Before the metadata of B
+    note: "B"
+  ; About A
+  Assets:Account-A  100 USD
+""")
+
+
+def test_transaction_keep_comments_combined_postings(tmpdir):
+    journal_path = create_journal(
+        tmpdir, """
+2015-02-01 * "Test transaction"
+  ; Fee
+  Assets:Card  -5 USD
+  ; First payment
+  Assets:Card  -10 USD
+  ; Food
+  Expenses:Food  45 USD
+  ; Second payment
+  Assets:Card  -30 USD
+  ; Below
+""")
+    editor = journal_editor.JournalEditor(journal_path)
+    old_entry = editor.entries[0]
+    fee, payment, food, _ = old_entry.postings
+    combined_posting = payment._replace(
+        units=Amount(Decimal(-40), "USD"),
+        meta={**payment.meta, "key-b": Decimal(2), "key-a": Decimal(1)})
+    stage = editor.stage_changes()
+    stage.change_entry(
+        old_entry,
+        old_entry._replace(postings=[
+            fee, combined_posting,
+            food._replace(units=Amount(Decimal(20), "USD")),
+            Posting("Expenses:Drinks", Amount(Decimal(25), "USD"), None, None,
+                    None, {"key-b": Decimal(2), "key-a": Decimal(1)}),
+        ]))
+    stage.apply()
+    check_file_contents(
+        journal_path, """
+2015-02-01 * "Test transaction"
+  ; Fee
+  Assets:Card  -5 USD
+  ; First payment
+  ; Second payment
+  ; Below
+  Assets:Card  -40 USD
+    key-b: 2
+    key-a: 1
+  ; Food
+  Expenses:Food  20 USD
+  Expenses:Drinks  25 USD
+    key-a: 1
+    key-b: 2
+""")
+    check_journal_entries(editor)
+
+
+def test_transaction_tags_and_links_on_own_line(tmpdir):
+    contents = """
+2015-02-01 * "Test transaction"
+  #tag1 ^link1
+  key-a: 1
+  #tag2 ; Comment
+  Assets:Account-A  100 USD
+  Assets:Account-B
+"""
+    journal_path = create_journal(tmpdir, contents)
+    editor = journal_editor.JournalEditor(journal_path)
+    old_entry = editor.entries[0]
+    assert old_entry.tags == {"tag1", "tag2"}
+    stage = editor.stage_changes()
+    stage.change_entry(old_entry,
+                       old_entry._replace(meta={**old_entry.meta, "key-b": Decimal(2)}))
+    stage.apply()
+    check_file_contents(
+        journal_path, contents.replace("  key-a: 1\n", "  key-a: 1\n  key-b: 2\n"))
+    check_journal_entries(editor)
+
+    # The first line has all tags and links once it is replaced.
+    old_entry = editor.entries[0]
+    stage = editor.stage_changes()
+    stage.change_entry(old_entry,
+                       old_entry._replace(tags=frozenset(["tag2"])))
+    stage.apply()
+    check_file_contents(
+        journal_path, """
+2015-02-01 * "Test transaction" #tag2 ^link1
+  key-a: 1
+  key-b: 2
+  ; Comment
+  Assets:Account-A  100 USD
+  Assets:Account-B
+""")
+    check_journal_entries(editor)
+
+
 def test_two(tmpdir):
     journal_path = create_journal(
         tmpdir, """
