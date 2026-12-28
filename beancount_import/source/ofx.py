@@ -554,7 +554,7 @@ DESC_KEY = 'desc'
 
 OFX_FEATURE_KEYS = [OFX_TYPE_KEY, OFX_TYPE_TRANSFER_KEY, OFX_MEMO_KEY, OFX_NAME_KEY]
 
-cache_version_number = 6
+cache_version_number = 7
 
 valid_account_types = frozenset([
     'cash_only',
@@ -715,7 +715,9 @@ class ParsedOfxStatement(object):
                     total = find_child(tran, 'total', parse_ofx_decimal)
                 units = find_child(tran, 'units', parse_ofx_decimal)
                 unitprice = find_child(tran, 'unitprice', parse_ofx_decimal)
-                if units and total and unitprice:
+                # Options report contracts in UNITS but a per-share premium in
+                # UNITPRICE. Their cost already accounts for SHPERCTRCT below.
+                if trantype not in OPT_TYPES and units and total and unitprice:
                     error_ratio = abs(units * unitprice / total)
                     if error_ratio > UNITPRICE_ERROR_UPPER_BOUND or error_ratio < UNITPRICE_ERROR_LOWER_BOUND:
                         id_type = find_child(tran, 'uniqueidtype')

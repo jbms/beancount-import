@@ -155,6 +155,55 @@ def test_comma_decimal_amounts(tmp_path):
     assert [b.number for b in statement.raw_cash_balance_entries] == [D('100.99')]
 
 
+@pytest.mark.parametrize('action, units, shares, total, cost', [
+    ('BUYTOOPEN', '2', '100', '-250.65', D('125.00')),
+    ('SELLTOOPEN', '-2', '10', '24.35', D('12.50')),
+    ('BUYTOCLOSE', '2', '10', '-25.65', None),
+    ('SELLTOCLOSE', '-2', '100', '249.35', None),
+])
+def test_option_premium_is_per_share(tmp_path, action, units, shares, total, cost):
+    side = 'BUY' if action.startswith('BUY') else 'SELL'
+    statement = tmp_path / 'options.ofx'
+    statement.write_text(
+        '<OFX><ORG>broker.test<INVSTMTMSGSRSV1><INVSTMTTRNRS><INVSTMTRS>'
+        '<CURDEF>USD<INVACCTFROM><BROKERID>broker.test<ACCTID>TEST'
+        '</INVACCTFROM><INVTRANLIST>'
+        f'<{side}OPT><INV{side}><INVTRAN><FITID>trade-1<DTTRADE>20230119</INVTRAN>'
+        '<SECID><UNIQUEID>TESTCUSIP<UNIQUEIDTYPE>CUSIP</SECID>'
+        f'<UNITS>{units}<UNITPRICE>1.25<COMMISSION>0.65<TOTAL>{total}'
+        f'<SUBACCTSEC>CASH<SUBACCTFUND>CASH</INV{side}>'
+        f'<OPT{side}TYPE>{action}<SHPERCTRCT>{shares}</{side}OPT>'
+        '</INVTRANLIST></INVSTMTRS></INVSTMTTRNRS></INVSTMTMSGSRSV1></OFX>',
+        encoding='ascii')
+    ledger = tmp_path / 'journal.beancount'
+    ledger.write_text(
+        '2023-01-01 open Assets:Brokerage\n'
+        '  ofx_org: "broker.test"\n'
+        '  ofx_broker_id: "broker.test"\n'
+        '  account_id: "TEST"\n'
+        '  ofx_account_type: "securities_and_cash"\n'
+        '  commission_account: "Expenses:Commission"\n'
+        '  capital_gains_account: "Income:CapitalGains"\n'
+        '2023-01-01 commodity TEST\n'
+        '  cusip: "TESTCUSIP"\n', encoding='ascii')
+
+    journal = JournalEditor(str(ledger))
+    assert not journal.errors
+    source = ofx.OfxSource([str(statement)], log_status=lambda _: None)
+    results = SourceResults()
+    source.prepare(journal, results)
+    assert not results.messages
+    [pending] = results.pending
+    [entry] = pending.entries
+    postings = {p.account: p for p in entry.postings}
+    option = postings['Assets:Brokerage:TEST']
+    assert option.units == Amount(D(units), 'TEST')
+    assert option.cost.number_per == cost
+    assert option.price == Amount(D('1.25'), 'USD')
+    assert postings['Expenses:Commission'].units == Amount(D('0.65'), 'USD')
+    assert postings['Assets:Brokerage:Cash'].units == Amount(D(total), 'USD')
+
+
 def test_buyother_and_sellother(tmp_path):
     def trade(tag, fitid, units, total):
         buy_or_sell = 'INVSELL' if tag.startswith('SELL') else 'INVBUY'

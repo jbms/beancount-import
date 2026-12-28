@@ -93,7 +93,7 @@ def test_missing_statement_currency_is_reported_without_consuming_fitid(tmp_path
     assert posting.units.currency == 'AUD'
 
 
-@pytest.mark.parametrize('cache_version', [4, 5])
+@pytest.mark.parametrize('cache_version', [4, 5, 6])
 def test_old_cache_reparses_closing_balance(tmp_path, monkeypatch, cache_version):
     path = tmp_path / 'balance.ofx'
     cache = tmp_path / 'ofx.cache'
