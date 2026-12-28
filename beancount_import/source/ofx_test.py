@@ -199,7 +199,7 @@ def test_option_premium_is_per_share(tmp_path, action, units, shares, total, cos
     option = postings['Assets:Brokerage:TEST']
     assert option.units == Amount(D(units), 'TEST')
     assert option.cost.number_per == cost
-    assert option.price == Amount(D('1.25'), 'USD')
+    assert option.price == Amount(D('1.25') * D(shares), 'USD')
     assert postings['Expenses:Commission'].units == Amount(D('0.65'), 'USD')
     assert postings['Assets:Brokerage:Cash'].units == Amount(D(total), 'USD')
 
