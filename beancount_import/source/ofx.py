@@ -1064,9 +1064,10 @@ class ParsedOfxStatement(object):
                 is_closing_txn = False
                 if raw.trantype in OPT_TYPES:
                     assert(raw.optsharesperctrct is not None)
+                    contract_price = unitprice * raw.optsharesperctrct
 
                     if raw.opttradetype.find('TOCLOSE') == -1:
-                        price_per = unitprice * raw.optsharesperctrct
+                        price_per = contract_price
                     else:
                         is_closing_txn = True
                         price_per = None
@@ -1078,7 +1079,7 @@ class ParsedOfxStatement(object):
                         date=None,
                         label=None,
                         merge=False)
-                    price = Amount(number=unitprice, currency=self.currency)
+                    price = Amount(number=contract_price, currency=self.currency)
 
                 elif raw.trantype in SELL_TYPES or (raw.trantype == 'TRANSFER' and
                                                   units < ZERO):
