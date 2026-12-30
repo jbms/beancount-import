@@ -239,7 +239,7 @@ class TripletEncoder(object):
                     m = ms[rng.integers(len(ms))]
                     pick.append(m[rng.integers(len(m))])
                 idx.extend(pick)
-                lab.extend([li] * K)
+                lab.extend([int(li)] * K)
             lab_arr = np.array(lab)
             Xb = X[np.array(idx)]
             cols = np.unique(Xb.indices)
