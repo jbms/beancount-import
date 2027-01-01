@@ -99,6 +99,25 @@ def import_transaction(tmp_path: Path, text: str, journal_text: str = '',
     return entry, editor
 
 
+@pytest.mark.parametrize('marker', [True, 'entry'])
+def test_skip_importer_marked_duplicates(tmp_path, marker):
+    class MarkedImporter(BeancountLedgerImporter):
+        def extract(self, file, existing_entries):
+            first, second = super().extract(file, existing_entries)
+            first.meta['__duplicate__'] = second if marker == 'entry' else marker
+            second.meta['__duplicate__'] = False
+            return [first, second]
+
+    entry, _ = import_transaction(tmp_path, '''2020-01-01 * "Already recorded"
+  Assets:Bank -10 USD
+  Expenses:Food 10 USD
+2020-01-02 * "New"
+  Assets:Bank -10 USD
+  Expenses:Food 10 USD
+''', importer=MarkedImporter())
+    assert entry.narration == 'New'
+
+
 def test_import_rounding_within_inferred_tolerance(tmp_path):
     entry, _ = import_transaction(tmp_path, '''2020-01-01 * "Currency exchange"
   Assets:Bank -1.00 USD

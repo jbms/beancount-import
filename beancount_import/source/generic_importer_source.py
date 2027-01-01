@@ -25,6 +25,7 @@ from beancount.core.convert import get_weight
 from beancount.core.number import MISSING
 from beangulp.importer import Importer, ImporterProtocol, Adapter
 from beangulp.cache import get_file
+from beangulp.extract import DUPLICATE
 from beancount.parser.booking_full import convert_costspec_to_cost
 
 from ..matching import FIXME_ACCOUNT, SimpleInventory
@@ -73,6 +74,8 @@ class ImporterSource(DescriptionBasedSource):
             # collect  all entries in current statement, grouped by hash
             hashed_entries = OrderedDict() #type: Dict[Hashable, Directive]
             for entry in f_entries:
+                if entry.meta.get(DUPLICATE):
+                    continue
                 key_ = self._get_key_from_imported_entry(entry)
                 self._add_description(entry)
                 hashed_entries.setdefault(key_, []).append(entry)
